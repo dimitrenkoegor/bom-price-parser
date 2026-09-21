@@ -21,6 +21,8 @@ python price_parser.py --input "<запрос.xlsx>" --output "final/<имя_р�
   `--preview-path` — свой путь к превью (монитор кладёт его в папку задания).
 - `--rub-rate 80 --rub-markup 4` — курс и наценка вручную (иначе ЦБ + `config/settings.toml`).
 - `--limit N` — первые N позиций; `--no-cache` — не брать ответы площадок из `work/cache`.
+- `--warehouse <xlsx>` — свой файл склада (иначе `[warehouse].path`); `--no-warehouse` —
+  не смотреть склад, только API.
 
 Проверка одной позиции:
 
@@ -35,12 +37,15 @@ python price_parser.py --once <PN> <QTY> --manufacturer <бренд> --yes
    № · PN · Кол-во · Производитель · Исходное наименование · Уверенность · Замечания.
    Красный PN — не распознан, жёлтый производитель — пустой (уйдёт в RFQ). Без `--yes`
    ждёт правок и перечитывает превью.
-2. По каждой позиции опрашивает франшизные API (DigiKey, Mouser, TME, Newark/Farnell)
+2. Читает собственный склад (`src/bomprice/warehouse.py`, `stock/NEW_Склад.xlsx`); нет
+   файла — предупреждение и работа только по API. По каждой позиции опрашивает франшизные API (DigiKey, Mouser, TME, Newark/Farnell)
    вариантами написания до первого попадания, затем повторно найденными точными
    артикулами (`src/bomprice/collect.py`). Позиции идут в 4 потока, к одному хосту — по
    одному запросу с его темпом.
 3. Выбирает одно предложение по регламенту
-   [`../rules/price-selection.md`](../rules/price-selection.md) (`src/bomprice/select.py`).
+   [`../rules/price-selection.md`](../rules/price-selection.md) (`src/bomprice/select.py`):
+   приоритет DigiKey/Mouser в наличии, склад против API по стоимости, при нехватке на
+   складе остаток докупается через API.
 4. RFQ-остаток добивает агрегаторами (`oemsecrets`, в пределах суточной квоты, только
    авторизованные продавцы), затем LLM-контуром (если `ENABLE_CLAUDE_FALLBACK=true`:
    подсказка написания артикула → обязательное подтверждение ценой в API).
@@ -55,6 +60,7 @@ python price_parser.py --once <PN> <QTY> --manufacturer <бренд> --yes
 
 ## Где лежат файлы
 
-- `start/` — входные запросы; `final/` — результаты (в репозиторий не попадают).
+- `start/` — входные запросы; `final/` — результаты; `stock/` — выгрузка собственного
+  склада (в репозиторий не попадают).
 
 Ключи, домены, зависимости, диагностика — [`../references/environment.md`](../references/environment.md).

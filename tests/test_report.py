@@ -67,6 +67,42 @@ class TestWorkbook(unittest.TestCase):
         self.assertIn("персиковым", text)
         self.assertIn("84.0000", text)
 
+    def test_stock_block_and_alternatives(self):
+        alts = [{"distributor": "DigiKey", "distr_pn": "DK-1", "moq": 1, "stock": 5000,
+                 "in_stock": True, "lead": None, "price_usd": 6.0, "total_usd": 120.0},
+                {"distributor": "Newark", "distr_pn": "NWK-1", "moq": 1, "stock": 0,
+                 "in_stock": False, "lead": 10, "price_usd": 5.0, "total_usd": 100.0}]
+        split = found(qty=30, price_usd=6.0, stock_avail=10, stock_dc="22+", stock_price_usd=2.0,
+                      stock_price_rub=168.0, from_stock=10, to_buy=20, alternatives=alts)
+        whole = found(distributor="Склад", source_id="warehouse", price_usd=2.0, price_rub=168.0,
+                      stock_avail=100, stock_price_usd=2.0, stock_price_rub=168.0,
+                      from_stock=100, to_buy=0, alternatives=alts[:1])
+        ws, _ = self._build([split, whole, RFQ])
+        heads = [c.value for c in ws[1]]
+        self.assertEqual(len(heads), 10 + 6 + 3 * 7)
+        self.assertEqual(heads[10], "Склад: доступно")
+        self.assertEqual(heads[16], "Вариант 1: Distributor")
+        k = 11                                                  # колонка K
+        self.assertEqual([ws.cell(row=2, column=c).value for c in range(k, k + 6)],
+                         [10, "22+", 2.0, 168.0, 10, 20])
+        self.assertEqual(ws.cell(row=2, column=k).fill.fgColor.rgb[-6:], report.FILL_STOCK)
+        self.assertEqual(ws.cell(row=2, column=17).value, "DigiKey")
+        self.assertEqual(ws.cell(row=2, column=24).value, "Newark")
+        self.assertEqual(ws.cell(row=2, column=28).value, "10 weeks")
+        self.assertIsNone(ws.cell(row=2, column=31).value)      # третьего варианта нет
+        self.assertEqual(ws.cell(row=3, column=5).value, "Склад")
+        self.assertEqual(ws.cell(row=3, column=10).value, 168.0)   # рубли склада как есть
+        self.assertEqual(ws.cell(row=3, column=1).fill.fgColor.rgb[-6:], report.FILL_STOCK)
+        self.assertIsNone(ws.cell(row=4, column=k).value)       # у RFQ без склада блок пустой
+        note = ws.cell(row=6, column=1).value
+        self.assertIn("полностью закрыто позиций — 1, частично — 1", note)
+        self.assertIn("Приоритет DigiKey/Mouser", note)
+
+    def test_moq_footnote_uses_top_up_quantity(self):
+        text = report.footnote([found(qty=30, moq=25, from_stock=10, to_buy=20, stock_avail=10)],
+                               RATES, ["DigiKey"])
+        self.assertIn("BAS16H (MOQ 25)", text)
+
     def test_llm_rows_are_peach(self):
         ws, _ = self._build([found(llm_assisted=True)])
         self.assertEqual(ws.cell(row=2, column=1).fill.fgColor.rgb[-6:], report.FILL_LLM)

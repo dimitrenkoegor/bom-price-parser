@@ -24,16 +24,18 @@ src/bomprice/
   adapters/api_aggregator.py         oemsecrets, nexar, arrow
   bomread.py                         Excel/txt → позиции, превью и обратно
   collect.py                         опрос площадок по позиции + второй проход точными артикулами
-  select.py                          регламент отбора одного предложения
-  report.py                          10-колоночный xlsx + сноска
+  warehouse.py                       собственный склад: чтение xlsx и сопоставление с позицией
+  select.py                          регламент отбора: приоритет площадок, склад против API
+  report.py                          xlsx: A–J эталон + блок склада + три варианта + сноска
   llm.py                             LLM-контур (headless claude) с проверкой через API
   cli.py                             разбор флагов и поток прогона
-config/settings.toml     темп, кэш, курс, [selection]
+config/settings.toml     темп, кэш, курс, [selection], [warehouse]
 config/sources.toml      площадки: только tier = "api"
 config/brands.toml       словарь брендов — ОБЩИЙ с count pars
 tests/                   unittest; test_mpn.py общий с count pars
 work/                    кэш ответов, квоты, курсы (удаляемо)
 start/  final/           вход / выход
+stock/                   выгрузка собственного склада (NEW_Склад.xlsx), вне репозитория
 ```
 
 Общие с count pars файлы (`mpn.py`, `brands.toml`, `test_mpn.py`, адаптеры API) должны
@@ -75,6 +77,9 @@ start/  final/           вход / выход
 | цена есть, а нужна свежая | ответ взят из кэша | `--no-cache` либо снести `work/cache` |
 | `в книге нет листа …` | опечатка в `--sheet` | взять имя из списка в сообщении |
 | колонки RUB пустые | ЦБ не ответил | `--rub-rate 85` |
+| `файл склада не найден` | нет `stock/NEW_Склад.xlsx` | скопировать выгрузку в `stock/` либо `--warehouse <путь>`; без склада — `--no-warehouse` |
+| `склад не прочитан` / `не найдена шапка` | в выгрузке переименованы колонки | нужны «P/N для МП» и «Доступное кол-во» (или «Кол-во»); лист — `[warehouse].sheet` |
+| все позиции RFQ, в сводке `HTTP 429` / `Maximum calls per day exceeded` / `Developer Over Rate` | исчерпаны суточные лимиты площадок | позиции не проверены, а не «не найдены»; перегнать на следующий день |
 
 Сырые ответы площадок — `work/cache/<площадка>/`; в контекст модели их целиком не тащить.
 

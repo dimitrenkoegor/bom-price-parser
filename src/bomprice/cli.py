@@ -4,7 +4,8 @@ bat-файлы и mail_monitor.py (--input --output --preview-path --yes).
 Поток:
   1. позиции из Excel/txt (или одна из --once) → превью → пауза без --yes;
   2. курс ЦБ; готовность площадок по .env;
-  3. по каждой позиции: опрос франшизных API → регламент отбора (select);
+  3. собственный склад (warehouse) → по каждой позиции: опрос франшизных API →
+     регламент отбора (select.decide: склад против API, приоритет DigiKey/Mouser);
   4. RFQ-остаток: агрегаторы (oemsecrets, в пределах квоты), затем LLM-контур;
   5. xlsx по эталону + две строки итога для монитора.
 """
@@ -18,6 +19,7 @@ import sys
 from pathlib import Path
 
 from . import bomread, collect as collectmod, fx as fxmod, llm, registry, report, select as selectmod, store
+from . import warehouse as whmod
 
 
 def _col(text: str) -> int:
@@ -74,6 +76,44 @@ def print_preview(parts, preview_path, log=print) -> None:
         log(f"  ... ещё {len(parts) - 30}")
 
 
+def load_warehouse(args, log=print):
+    """Склад из [warehouse] настроек или --warehouse. Нет файла — работаем только по API."""
+    cfg = store.settings().get("warehouse", {})
+    if args.no_warehouse or not (args.warehouse or cfg.get("enabled")):
+        return None, cfg
+    path = Path(args.warehouse or cfg.get("path") or "stock/NEW_Склад.xlsx")
+    if not path.is_absolute():
+        path = store.ROOT / path
+    try:
+        wh = whmod.load(path, cfg.get("sheet") or "")
+    except FileNotFoundError:
+        log(f"\nВНИМАНИЕ: файл склада не найден ({path}) — считаю только по API.")
+        return None, cfg
+    except Exception as exc:                          # noqa: BLE001 — склад не роняет прогон
+        log(f"\nВНИМАНИЕ: склад не прочитан ({type(exc).__name__}: {exc}) — считаю только по API.")
+        return None, cfg
+    log(f"Склад: {path.name}, лист «{wh.sheet}», позиций с остатком: {len(wh.rows)}")
+    return wh, cfg
+
+
+def result_line(result: dict) -> str:
+    """Строка консоли по позиции: склад, докупка, выбранный дистрибьютор."""
+    head = ""
+    if result.get("stock_avail"):
+        price = result.get("stock_price_rub")
+        head = (f"склад {result['stock_avail']} шт"
+                + (f" × {price:.2f} ₽" if price else " без цены")
+                + f", взять {result.get('from_stock', 0)}, докупить {result.get('to_buy', 0)}  ")
+    if result["status"] != "FOUND":
+        return f"    -> {head}RFQ ({result.get('reason', '')[:100]})"
+    if result.get("source_id") == selectmod.WAREHOUSE_ID:
+        return f"    -> {head}всё со склада"
+    tag = "В наличии" if result["in_stock"] else "под заказ"
+    return (f"    -> {head}{result['distributor']}  ${result['price_usd']:.3f}  "
+            f"({tag}, склад {result['stock']}, MOQ {result['moq']}, "
+            f"закупка {result['order_qty']} шт = ${result['total_usd']:.2f})")
+
+
 def run(args, log=print) -> int:
     preview_path = Path(args.preview_path) if args.preview_path else store.PREVIEW
 
@@ -118,8 +158,11 @@ def run(args, log=print) -> int:
         log(f"\nАктивные источники: {', '.join(s.title for s in main_sources)}"
             + (f"; добивка RFQ: {', '.join(s.title for s in fallback_sources)}" if fallback_sources else ""))
 
-    # 4) поиск
+    # 4) склад, затем поиск
     accept = selectmod.accept_set()
+    wh, wh_cfg = load_warehouse(args, log)
+    wh_label = wh_cfg.get("label") or "Склад"
+    stocks: dict[int, dict | None] = {}
     stats = collectmod.Stats()
     use_cache = not args.no_cache
     results: list[dict] = [None] * len(parts)  # type: ignore[list-item]
@@ -132,16 +175,11 @@ def run(args, log=print) -> int:
             return index, selectmod.rfq(part, "артикул не распознан"), lines + ["    -> RFQ: артикул не распознан"]
         if not part.manufacturer:
             return index, selectmod.rfq(part, "производитель не указан"), lines + ["    -> RFQ: производитель не указан"]
+        stocks[index] = wh.lookup(part, accept) if wh is not None else None
         offers = collectmod.collect_with_resolution(part, main_sources, stats, accept, use_cache,
                                                     log=lines.append)
-        result = selectmod.best(offers, part, rates, sources_by_id)
-        if result["status"] == "FOUND":
-            tag = "В наличии" if result["in_stock"] else "под заказ"
-            lines.append(f"    -> {result['distributor']}  ${result['price_usd']:.3f}  "
-                         f"({tag}, склад {result['stock']}, MOQ {result['moq']}, "
-                         f"закупка {result['order_qty']} шт = ${result['total_usd']:.2f})")
-        else:
-            lines.append(f"    -> RFQ ({result.get('reason', '')[:100]})")
+        result = selectmod.decide(offers, part, stocks[index], rates, sources_by_id, label=wh_label)
+        lines.append(result_line(result))
         return index, result, lines
 
     workers = max(1, int(store.settings().get("run", {}).get("workers", 4)))
@@ -158,7 +196,8 @@ def run(args, log=print) -> int:
         recovered = 0
         for i in pending:
             offers = collectmod.collect_part(parts[i], fallback_sources, stats, use_cache, log)
-            cand = selectmod.best(offers, parts[i], rates, sources_by_id)
+            cand = selectmod.decide(offers, parts[i], stocks.get(i), rates, sources_by_id,
+                                    label=wh_label)
             if cand["status"] == "FOUND":
                 results[i] = cand
                 recovered += 1
@@ -168,7 +207,8 @@ def run(args, log=print) -> int:
 
     # 6) LLM-контур
     try:
-        llm.assisted_pass(results, parts, main_sources, sources_by_id, rates, stats, use_cache, log)
+        llm.assisted_pass(results, parts, main_sources, sources_by_id, rates, stats, use_cache, log,
+                          stocks=stocks, stock_label=wh_label)
     except Exception as exc:                          # noqa: BLE001
         log(f"LLM-контур пропущен: {exc}")
 
@@ -203,6 +243,9 @@ def main(argv=None) -> int:
     ap.add_argument("--yes", "-y", action="store_true", help="не спрашивать подтверждение")
     ap.add_argument("--limit", type=int, default=0, help="взять только первые N позиций")
     ap.add_argument("--no-cache", action="store_true", help="не брать ответы площадок из work/cache")
+    ap.add_argument("--warehouse", default=None,
+                    help="xlsx собственного склада (по умолч. [warehouse].path в config/settings.toml)")
+    ap.add_argument("--no-warehouse", action="store_true", help="не смотреть склад, только API")
     args = ap.parse_args(argv)
     try:
         return run(args)

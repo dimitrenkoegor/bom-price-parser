@@ -85,8 +85,10 @@ def suggest(items: list[dict], timeout: int = 180, log=print) -> list[dict]:
 
 
 def assisted_pass(results: list[dict], parts, sources, sources_by_id, rates, stats,
-                  use_cache: bool = True, log=print) -> int:
-    """Для RFQ-остатка: подсказка LLM → проверка через API → замена строки. → сколько добрано."""
+                  use_cache: bool = True, log=print, stocks: dict | None = None,
+                  stock_label: str = "Склад") -> int:
+    """Для RFQ-остатка: подсказка LLM → проверка через API → замена строки. → сколько добрано.
+    stocks — складские остатки по индексу позиции: докупка считается на остаток после склада."""
     if not store.env_flag("ENABLE_CLAUDE_FALLBACK"):
         return 0
     pending = [(i, r) for i, r in enumerate(results) if r.get("status") == "RFQ" and r.get("pn")]
@@ -119,7 +121,8 @@ def assisted_pass(results: list[dict], parts, sources, sources_by_id, rates, sta
         probe = bomread.literal_part(parts[i].part_id, mpn, r.get("qty", 1), manu,
                                      r.get("description", ""))
         offers = collectmod.collect_with_resolution(probe, sources, stats, accept, use_cache, log)
-        cand = selectmod.best(offers, probe, rates, sources_by_id)
+        cand = selectmod.decide(offers, probe, (stocks or {}).get(i), rates, sources_by_id,
+                                label=stock_label)
         if cand.get("status") != "FOUND":
             continue
         cand["pn"] = r["pn"]                      # в колонке A остаётся запрошенное написание

@@ -28,8 +28,10 @@ def src(id="digikey", kind="franchise", **kw):
 
 
 DIGIKEY, MOUSER = src("digikey"), src("mouser", adapter="mouser")
+NEWARK, TME = src("newark", adapter="farnell"), src("tme", adapter="tme")
 OEM = src("oemsecrets", kind="aggregator", adapter="oemsecrets")
-BY_ID = {s.id: s for s in (DIGIKEY, MOUSER, OEM)}
+BY_ID = {s.id: s for s in (DIGIKEY, MOUSER, NEWARK, TME, OEM)}
+PREF = dict(CFG, preferred_sources=["digikey", "mouser"])
 
 
 def part(pn="Q 10,240-SS3", qty=300, mfr="Jauch"):
@@ -163,6 +165,134 @@ class TestMoq(unittest.TestCase):
         result = selectmod.best([rec], p, RATES, BY_ID, CFG)
         self.assertEqual(result["price_usd"], 4.0)
         self.assertEqual(result["break_qty"], 500)
+
+
+class TestPreferredSources(unittest.TestCase):
+    """DigiKey/Mouser выигрывают при любой цене, но только когда всё количество в наличии
+    и MOQ не выше запроса."""
+
+    def _offers(self, p, **dk):
+        newark = offer("newark", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="NWK",
+                       stock=5000, breaks=[{"qty": 1, "price": 5.0}])
+        digikey = offer("digikey", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="DK",
+                        stock=dk.pop("stock", 5000), moq=dk.pop("moq", 1),
+                        breaks=dk.pop("breaks", [{"qty": 1, "price": 9.0}]), **dk)
+        return newark, digikey
+
+    def test_digikey_in_stock_beats_cheaper_newark(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.best(list(self._offers(p)), p, RATES, BY_ID, PREF)
+        self.assertEqual(result["distr_pn"], "DK")
+        self.assertEqual(selectmod.best(list(self._offers(p)), p, RATES, BY_ID, CFG)["distr_pn"], "NWK")
+
+    def test_cheaper_of_digikey_and_mouser_wins(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        newark, digikey = self._offers(p)
+        mouser = offer("mouser", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="MSR",
+                       stock=5000, breaks=[{"qty": 1, "price": 8.0}])
+        self.assertEqual(selectmod.best([newark, digikey, mouser], p, RATES, BY_ID, PREF)["distr_pn"], "MSR")
+
+    def test_no_priority_when_digikey_lacks_full_quantity(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.best(list(self._offers(p, stock=10)), p, RATES, BY_ID, PREF)
+        self.assertEqual(result["distr_pn"], "NWK")
+
+    def test_no_priority_when_digikey_moq_above_request(self):
+        p = part("LT3014ES5", 2, "Analog Devices")
+        offers = self._offers(p, moq=2500, breaks=[{"qty": 2500, "price": 3.0}])
+        self.assertEqual(selectmod.best(list(offers), p, RATES, BY_ID, PREF)["distr_pn"], "NWK")
+
+    def test_aggregator_seller_digikey_is_preferred(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        newark, _dk = self._offers(p)
+        agg = offer("oemsecrets", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="AGG",
+                    seller="DigiKey Electronics", seller_kind="franchise", stock=5000,
+                    breaks=[{"qty": 1, "price": 9.0}])
+        self.assertEqual(selectmod.best([newark, agg], p, RATES, BY_ID, PREF)["distr_pn"], "AGG")
+
+    def test_three_alternatives_from_different_distributors(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        newark, digikey = self._offers(p)
+        dk_reel = offer("digikey", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="DK-REEL",
+                        stock=5000, moq=2500, breaks=[{"qty": 2500, "price": 3.0}])
+        mouser = offer("mouser", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="MSR",
+                       stock=0, lead_days=70, breaks=[{"qty": 1, "price": 4.0}])
+        tme = offer("tme", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="TME",
+                    stock=5000, breaks=[{"qty": 1, "price": 6.0}])
+        result = selectmod.best([newark, digikey, dk_reel, mouser, tme], p, RATES, BY_ID, PREF)
+        alts = result["alternatives"]
+        self.assertEqual([a["distr_pn"] for a in alts], ["DK", "NWK", "TME"])
+        self.assertEqual(alts[0]["total_usd"], 270.0)
+        self.assertEqual(alts[1]["distributor"], "Newark")
+
+
+class TestWarehouseDecision(unittest.TestCase):
+    """Склад против API: по стоимости, без приоритета площадок. RATES: 84 ₽ за $."""
+
+    def _api(self, p, price=5.0, **kw):
+        return offer("digikey", pn="LT3014ES5#TRPBF", mfr="Analog Devices", part=p, sku="DK",
+                     stock=kw.pop("stock", 5000), moq=kw.pop("moq", 1),
+                     breaks=kw.pop("breaks", [{"qty": 1, "price": price}]), **kw)
+
+    def _stock(self, avail, price_rub=168.0):
+        return {"pn": "LT3014ES5#TRPBF", "quality": "suffix", "manufacturer": "Analog Devices",
+                "avail": avail, "price_rub": price_rub, "dc": "22+"}
+
+    def test_no_stock_behaves_like_best(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.decide([self._api(p)], p, None, RATES, BY_ID, PREF)
+        self.assertEqual((result["distr_pn"], result["from_stock"], result["to_buy"]), ("DK", 0, 30))
+        self.assertNotIn("stock_avail", result)
+
+    def test_cheaper_stock_covers_whole_position(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.decide([self._api(p)], p, self._stock(100), RATES, BY_ID, PREF)   # $2 < $5
+        self.assertEqual(result["source_id"], selectmod.WAREHOUSE_ID)
+        self.assertEqual(result["distributor"], "Склад")
+        self.assertEqual((result["from_stock"], result["to_buy"]), (30, 0))
+        self.assertEqual((result["price_usd"], result["price_rub"]), (2.0, 168.0))
+        self.assertEqual(result["alternatives"][0]["distr_pn"], "DK")      # API виден для сравнения
+
+    def test_stock_loses_to_cheaper_api_but_stays_visible(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.decide([self._api(p, price=1.0)], p, self._stock(100), RATES, BY_ID, PREF)
+        self.assertEqual(result["distr_pn"], "DK")
+        self.assertEqual((result["from_stock"], result["to_buy"]), (0, 30))
+        self.assertEqual((result["stock_avail"], result["stock_price_rub"]), (100, 168.0))
+
+    def test_shortage_tops_up_through_api_priced_for_remainder(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        api = self._api(p, breaks=[{"qty": 1, "price": 6.0}, {"qty": 25, "price": 5.0}])
+        result = selectmod.decide([api], p, self._stock(10), RATES, BY_ID, PREF)
+        # склад 10 × $2 + API 20 × $6 = 140 < всё через API 30 × $5 = 150
+        self.assertEqual((result["from_stock"], result["to_buy"]), (10, 20))
+        self.assertEqual((result["distr_pn"], result["price_usd"], result["order_qty"]), ("DK", 6.0, 20))
+        self.assertEqual(result["qty"], 30)
+        self.assertEqual(result["status"], "FOUND")
+
+    def test_moq_makes_all_api_cheaper_than_split(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        reel = self._api(p, moq=500, breaks=[{"qty": 500, "price": 0.1}])   # 500 шт = $50 при любом остатке
+        result = selectmod.decide([reel], p, self._stock(10), RATES, BY_ID, PREF)
+        self.assertEqual((result["from_stock"], result["to_buy"]), (0, 30))
+
+    def test_partial_stock_with_api_rfq(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.decide([], p, self._stock(10), RATES, BY_ID, PREF)
+        self.assertEqual(result["status"], "RFQ")
+        self.assertEqual((result["from_stock"], result["to_buy"], result["qty"]), (10, 20, 30))
+
+    def test_stock_without_price_is_taken_without_comparison(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        result = selectmod.decide([self._api(p, price=0.01)], p, self._stock(100, None), RATES, BY_ID, PREF)
+        self.assertEqual(result["source_id"], selectmod.WAREHOUSE_ID)
+        self.assertIsNone(result["price_usd"])
+
+    def test_availability_first_in_stock_warehouse_beats_backordered_api(self):
+        p = part("LT3014ES5", 30, "Analog Devices")
+        api = self._api(p, price=1.0, stock=0, lead_days=70)
+        result = selectmod.decide([api], p, self._stock(100), RATES, BY_ID, PREF)
+        self.assertEqual(result["source_id"], selectmod.WAREHOUSE_ID)
 
 
 class TestAcceptance(unittest.TestCase):
