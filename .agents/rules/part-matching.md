@@ -43,7 +43,7 @@
   `STMicroelectronics`) и поглощения (`Linear Technology` = `Analog Devices`, `Cypress` =
   `Infineon`, `Fujitsu` (реле) = `FCL Components`) — секции `[brands]` и `[acquired_by]`
   в `config/brands.toml`. Неизвестный бренд из запроса сравнивается буквально.
-- Площадка не вернула производителя (oemsecrets) — цена принимается только при `exact`.
+- Площадка не вернула производителя у предложения — цена принимается только при `exact`.
 
 ## Составная ячейка «тип изделия + MPN + бренд»
 

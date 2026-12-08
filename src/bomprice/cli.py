@@ -4,9 +4,11 @@ bat-файлы и mail_monitor.py (--input --output --preview-path --yes).
 Поток:
   1. позиции из Excel/txt (или одна из --once) → превью → пауза без --yes;
   2. курс ЦБ; готовность площадок по .env;
-  3. собственный склад (warehouse) → по каждой позиции: опрос франшизных API →
-     регламент отбора (select.decide: склад против API, приоритет DigiKey/Mouser);
-  4. RFQ-остаток: агрегаторы (oemsecrets, в пределах квоты), затем LLM-контур;
+  3. собственный склад (warehouse) → по каждой позиции: oemsecrets (mode = "only",
+     умолчание) — франшизные API только если он не ответил; при "first" — по продавцам,
+     которых у него не нашлось; при "main" — все наравне → регламент отбора
+     (select.decide: склад против API, приоритет DigiKey/Mouser);
+  4. RFQ-остаток: агрегаторы с mode = "fallback" (в пределах квоты), затем LLM-контур;
   5. xlsx по эталону + две строки итога для монитора.
 """
 
@@ -145,17 +147,25 @@ def run(args, log=print) -> int:
     # 3) курс и площадки
     rates = fxmod.load(rub_rate=args.rub_rate or 0.0, markup=args.rub_markup)
     log(f"USD/RUB: {rates.usd_rub:.4f} ({rates.source}, {rates.at})")
-    main_sources = collectmod.usable_sources(("franchise",))
-    fallback_sources = collectmod.usable_sources(("aggregator",))
+    # этап площадки — mode в её настройке (oemsecrets по умолчанию first, см. store.SOURCE_DEFAULTS)
+    first_sources = collectmod.sources_for(*collectmod.LEAD_ROLES)
+    lead = first_sources[0] if first_sources else None
+    lead_only = lead is not None and collectmod.role(lead) == "only"
+    main_sources = first_sources[1:] + collectmod.sources_for("main")
+    fallback_sources = collectmod.sources_for("fallback")
+    queried = ([lead] if lead else []) + main_sources
     all_sources = registry.load_sources()
     sources_by_id = {s.id: s for s in all_sources}
-    if not main_sources:
+    if not queried:
         log("\nВНИМАНИЕ: ни одна площадка не готова (нет ключей в .env?). Все позиции уйдут в RFQ.")
         for src in all_sources:
             state, why = registry.readiness(src)
             log(f"  {src.id:<12} {state} {why}")
     else:
-        log(f"\nАктивные источники: {', '.join(s.title for s in main_sources)}"
+        log(f"\nАктивные источники: "
+            + (f"{lead.title}; прямые API только если он не ответит — " if lead_only
+               else f"сначала {lead.title}, затем по недостающим продавцам — " if lead else "")
+            + ", ".join(s.title for s in main_sources)
             + (f"; добивка RFQ: {', '.join(s.title for s in fallback_sources)}" if fallback_sources else ""))
 
     # 4) склад, затем поиск
@@ -176,8 +186,12 @@ def run(args, log=print) -> int:
         if not part.manufacturer:
             return index, selectmod.rfq(part, "производитель не указан"), lines + ["    -> RFQ: производитель не указан"]
         stocks[index] = wh.lookup(part, accept) if wh is not None else None
-        offers = collectmod.collect_with_resolution(part, main_sources, stats, accept, use_cache,
-                                                    log=lines.append)
+        if lead:
+            offers = collectmod.collect_lead_first(part, lead, main_sources, stats, accept,
+                                                   use_cache, log=lines.append)
+        else:
+            offers = collectmod.collect_with_resolution(part, main_sources, stats, accept, use_cache,
+                                                        log=lines.append)
         result = selectmod.decide(offers, part, stocks[index], rates, sources_by_id, label=wh_label)
         lines.append(result_line(result))
         return index, result, lines
@@ -207,14 +221,17 @@ def run(args, log=print) -> int:
 
     # 6) LLM-контур
     try:
-        llm.assisted_pass(results, parts, main_sources, sources_by_id, rates, stats, use_cache, log,
-                          stocks=stocks, stock_label=wh_label)
+        llm.assisted_pass(results, parts, [lead] if lead_only else queried, sources_by_id, rates,
+                          stats, use_cache, log, stocks=stocks, stock_label=wh_label)
     except Exception as exc:                          # noqa: BLE001
         log(f"LLM-контур пропущен: {exc}")
 
     log("\n" + collectmod.summary(stats))
     out_path = Path(args.output) if args.output else store.DEFAULT_OUTPUT
-    report.write_results(results, out_path, rates, [s.title for s in main_sources] or ["—"], log)
+    # в сноску — площадки, которые реально дали ответ (в режиме only обычно один oemsecrets)
+    used = [s.title for s in queried
+            if stats.by_source.get(s.id, {}).get("queries", 0) + stats.by_source.get(s.id, {}).get("cached", 0)]
+    report.write_results(results, out_path, rates, used or [s.title for s in queried] or ["—"], log)
     return 0
 
 

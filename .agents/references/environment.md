@@ -59,7 +59,7 @@ stock/                   выгрузка собственного склада 
 ## Нужен доступ в интернет
 
 - `api.digikey.com`, `api.mouser.com`, `api.tme.eu`, `api.element14.com`
-- `oemsecretsapi.com` (добивка), `api.nexar.com`, `identity.nexar.com` (если включён)
+- `pro1.oemsecretsapi.com` (платный тариф, хост — `host` в `[oemsecrets]` settings.toml), `api.nexar.com`, `identity.nexar.com` (если включён)
 - `www.cbr.ru` — курс рубля; `open.er-api.com` — кросс-курсы
 - `imap.mail.ru`, `smtp.mail.ru` — почтовый монитор
 
@@ -72,7 +72,8 @@ stock/                   выгрузка собственного склада 
 | `HTTP 401` | ключ протух или неверен | перевыпустить в кабинете площадки |
 | `HTTP 403` у Mouser | слишком часто | темп уже 0.5 rps; подождать, снизить `rate.rps` в `config/sources.toml` |
 | `HTTP 429` | превышен темп | снизить `rate.rps` |
-| `суточная квота исчерпана` | `rate.daily` / `OEMSECRETS_DAILY_LIMIT` | подождать суток; счётчик — `work/quota.json` |
+| `суточная квота исчерпана` | `rate.daily` / `OEMSECRETS_DAILY_LIMIT` (тариф 1000/сут) | подождать суток; счётчик — `work/quota.json`; oemsecrets тратит ≥1 на позицию, при исчерпании прогон идёт через франшизные API |
+| oemsecrets находит, но всё «продавец не авторизован» | `authorization = "list"`/`"both"` и продавца нет в `authorized_sellers`, либо только брокеры | `[oemsecrets]` в settings.toml: `authorization = "api"` или дописать продавца в список |
 | все позиции RFQ «производитель не указан» | не распозналась колонка производителя | открыть превью, вписать бренд или подсказать `--mfr-col` |
 | цена есть, а нужна свежая | ответ взят из кэша | `--no-cache` либо снести `work/cache` |
 | `в книге нет листа …` | опечатка в `--sheet` | взять имя из списка в сообщении |

@@ -7,9 +7,18 @@
 
 Франшизные API (`kind = "franchise"` в `config/sources.toml`: DigiKey, Mouser, TME,
 Newark/Farnell, Arrow) авторизованы по определению. У агрегаторов (`oemsecrets`, `nexar`)
-продавец принимается, если его имя содержит одну из подстрок `authorized_sellers`
-(DigiKey, Mouser, TME, Farnell/Newark, Arrow/Verical, TTI, Avnet, RS, Future, Heilind,
-Rutronik, Bürklin). Брокеры и маркетплейс-перепродавцы отсекаются.
+способ проверки задаёт `authorization` в секции площадки (`[oemsecrets]` в
+`config/settings.toml`):
+
+- `api` (умолчание oemsecrets) — по отметке самой площадки: `authorised` проходит,
+  `independent` (брокер) — нет;
+- `list` (умолчание без секции) — имя продавца содержит одну из подстрок
+  `authorized_sellers` (DigiKey, Mouser, TME, Farnell/Newark, Arrow/Verical, TTI, Avnet,
+  RS, Future, Heilind, Rutronik, Bürklin);
+- `both` — нужны и отметка, и список.
+
+Брокеры и маркетплейс-перепродавцы отсекаются в любом режиме. Там же в секции —
+фильтры продавцов (`regions`, `exclude_sellers`, `only_sellers`, `in_stock_only`).
 
 ## Порядок выбора
 
@@ -80,8 +89,10 @@ Rutronik, Bürklin). Брокеры и маркетплейс-перепрода
 
 ## Добивка RFQ-остатка
 
-1. Агрегаторы (`oemsecrets`): позиции с бо́льшим количеством первыми, в пределах суточной
-   квоты (`rate.daily`, перекрывается `OEMSECRETS_DAILY_LIMIT`).
+1. Агрегаторы с `mode = "fallback"`: позиции с бо́льшим количеством первыми, в пределах
+   суточной квоты (`rate.daily`, перекрывается `OEMSECRETS_DAILY_LIMIT`). oemsecrets по
+   умолчанию сюда не попадает — он работает в основном проходе (`mode = "first"`, см.
+   [`../workflows/api-search.md`](../workflows/api-search.md)).
 2. LLM-контур (`ENABLE_CLAUDE_FALLBACK=true`): headless Claude предлагает полное написание
    артикула и бренд, цены не спрашиваются; подсказка принимается только если по ней API
    дал цену по этому же регламенту. Такие строки помечаются персиковым.

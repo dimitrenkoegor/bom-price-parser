@@ -5,10 +5,11 @@
   1. нет артикула или производителя → RFQ (сюда такие позиции не доходят);
   2. артикул принимается при match_quality ∈ accept_quality (exact, mask,
      suffix, prefix_series) — аналоги и «частичные» совпадения отвергаются;
-  3. производитель обязан совпасть (с учётом поглощений); площадка без поля
-     производителя (oemsecrets) принимается только при exact;
+  3. производитель обязан совпасть (с учётом поглощений); предложение без поля
+     производителя принимается только при exact;
   4. продавец — только авторизованный: франшизные API по типу площадки,
-     агрегаторы — по списку authorized_sellers;
+     агрегаторы — по отметке площадки и/или списку authorized_sellers
+     (authorization в секции площадки, напр. [oemsecrets]);
   5. количество закупки — запрошенное, но не меньше MOQ, кратности заказа и
      нижнего ценового брекета; цена — по брекету при этом количестве, не-USD
      переводится в USD;
@@ -48,12 +49,35 @@ def accept_set(cfg: dict | None = None) -> set[str]:
     return set((cfg or config()).get("accept_quality") or DEFAULT_ACCEPT)
 
 
+AUTH_MODES = ("api", "list", "both")
+
+
+def authorization_mode(src: registry.Source | None) -> str:
+    """Как проверять авторизацию продавца агрегатора — authorization в [<id>] settings.toml:
+    api — отметка самой площадки (seller_kind = franchise), list — authorized_sellers,
+    both — обе сразу. Без настройки — list (у oemsecrets умолчание api, store.SOURCE_DEFAULTS)."""
+    if src is None:
+        return "list"
+    mode = str(store.source_settings(src.id).get("authorization") or "list").strip().lower()
+    if mode not in AUTH_MODES:
+        raise SystemExit(f"[{src.id}] authorization = {mode!r}: допустимо {', '.join(AUTH_MODES)}")
+    return mode
+
+
 def seller_allowed(rec: dict, src: registry.Source | None, cfg: dict) -> bool:
-    """Франшизный API — авторизован по определению; агрегатор — по имени продавца."""
+    """Франшизный API — авторизован по определению; агрегатор — по отметке площадки
+    и/или по имени продавца (authorization_mode)."""
     if src is not None and src.kind == "franchise":
         return True
     seller = (rec.get("seller") or "").lower()
-    return any(name.lower() in seller for name in cfg.get("authorized_sellers") or [])
+    listed = any(name.lower() in seller for name in cfg.get("authorized_sellers") or [])
+    flagged = rec.get("seller_kind") == "franchise"
+    mode = authorization_mode(src)
+    if mode == "api":
+        return flagged
+    if mode == "both":
+        return flagged and listed
+    return listed
 
 
 def acceptable(rec: dict, part: mpnmod.Part, src: registry.Source | None,

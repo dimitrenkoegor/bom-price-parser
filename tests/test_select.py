@@ -14,6 +14,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from bomprice import bomread, collect as collectmod, fx as fxmod, registry  # noqa: E402
 from bomprice import select as selectmod  # noqa: E402
 
+# Тесты не трогают work/: без этого фейковые ответы заглушек ложились в настоящий
+# кэш (work/cache) и следующий реальный прогон брал их за цены площадок, а квоты
+# в work/quota.json списывались впустую.
+_WORK_PATCHES = [
+    patch.object(collectmod.store, "cache_put", return_value=""),
+    patch.object(collectmod.store, "cache_get", return_value=None),
+    patch.object(collectmod.store, "quota_take", return_value=True),
+]
+
+
+def setUpModule():
+    for p in _WORK_PATCHES:
+        p.start()
+
+
+def tearDownModule():
+    for p in _WORK_PATCHES:
+        p.stop()
+
 RATES = fxmod.Rates(usd_rub=84.0, usd_rub_cbr=80.0, markup=4.0,
                     per_usd={"EUR": 0.9, "GBP": 0.75}, at="2026-09-09")
 CFG = {"accept_quality": ["exact", "mask", "suffix", "prefix_series"],
@@ -323,9 +342,34 @@ class TestAcceptance(unittest.TestCase):
     def test_aggregator_seller_filter(self):
         broker = offer(source="oemsecrets", seller="Some Broker Ltd", seller_kind="broker")
         authorized = offer(source="oemsecrets", seller="TTI Europe", seller_kind="broker", sku="tti-1")
-        result = selectmod.best([broker, authorized], part(), RATES, BY_ID, CFG)
+        with patch.object(selectmod, "authorization_mode", return_value="list"):
+            result = selectmod.best([broker, authorized], part(), RATES, BY_ID, CFG)
         self.assertEqual(result["status"], "FOUND")
         self.assertEqual(result["distributor"], "TTI Europe")
+
+    def test_aggregator_authorization_modes(self):
+        # отмечен площадкой, но не в списке / в списке, но отмечен брокером
+        flagged = offer(source="oemsecrets", seller="Rochester Electronics", seller_kind="franchise")
+        listed_broker = offer(source="oemsecrets", seller="TTI Americas", seller_kind="broker")
+        both = offer(source="oemsecrets", seller="Arrow Electronics", seller_kind="franchise")
+        expect = {"api": (True, False, True), "list": (False, True, True), "both": (False, False, True)}
+        for mode, flags in expect.items():
+            with patch.object(selectmod, "authorization_mode", return_value=mode):
+                got = tuple(selectmod.seller_allowed(r, OEM, CFG) for r in (flagged, listed_broker, both))
+            self.assertEqual(got, flags, mode)
+        # франшизный API — авторизован всегда, режим не спрашивается
+        self.assertTrue(selectmod.seller_allowed(offer(seller_kind="broker"), DIGIKEY, CFG))
+
+    def test_authorization_mode_from_settings(self):
+        with patch.object(selectmod.store, "settings", return_value={"oemsecrets": {"authorization": "Both"}}):
+            self.assertEqual(selectmod.authorization_mode(OEM), "both")
+        with patch.object(selectmod.store, "settings", return_value={}):
+            self.assertEqual(selectmod.authorization_mode(OEM), "api")   # умолчание oemsecrets
+            nexar = src("nexar", kind="aggregator", adapter="nexar")
+            self.assertEqual(selectmod.authorization_mode(nexar), "list")  # без своих умолчаний
+        with patch.object(selectmod.store, "settings", return_value={"oemsecrets": {"authorization": "all"}}):
+            with self.assertRaises(SystemExit):
+                selectmod.authorization_mode(OEM)
 
     def test_aggregator_without_manufacturer_needs_exact(self):
         p = part("BAS16H", 100, "Nexperia")
@@ -411,6 +455,171 @@ class TestCollect(unittest.TestCase):
         rec = collectmod._finalize(raw, p, src("tme", adapter="tme"), "exact", "ref")
         self.assertEqual(rec["offer_pn"], "LT1763CS8#PBF")
         self.assertEqual(rec["match_quality"], "exact")
+
+
+# Строки в форме ответа partsearch v3 (снято с pro1.oemsecretsapi.com 08.12.2026, сокращено)
+OEM_PAYLOAD = {"version": "3.0", "stock": [
+    {"part_number": "LM358DR", "manufacturer": "Texas Instruments", "sku": "296-1014-1-ND",
+     "distributor_authorisation_status": "authorised", "quantity_in_stock": 52000, "moq": 1,
+     "packaging": "Cut Tape", "lead_time": "6", "lead_time_format": "Weeks", "life_cycle": "Active",
+     "date_code": "", "buy_now_url": "https://analytics.oemsecrets.com/x",
+     "prices": {"USD": [{"unit_break": 1, "unit_price": "0.4200"}, {"unit_break": 100, "unit_price": "0.1900"}]},
+     "distributor": {"distributor_name": "DigiKey", "distributor_common_name": "DigiKey",
+                     "distributor_region": "North America"}},
+    {"part_number": "LM358DR", "manufacturer": "Texas Instruments", "sku": "",
+     "distributor_authorisation_status": "independent", "quantity_in_stock": 0, "moq": 10,
+     "lead_time": "0", "lead_time_format": "Unknown", "date_code": "2436",
+     "prices": "",
+     "distributor": {"distributor_name": "Win Source Europe", "distributor_common_name": "Win Source",
+                     "distributor_region": "Europe"}},
+    {"part_number": "LM358DR", "manufacturer": "Texas Instruments",
+     "distributor_authorisation_status": "authorised", "quantity_in_stock": 3000, "moq": 1,
+     "lead_time": "10", "lead_time_format": "Days",
+     "prices": {"None": [], "GBP": [{"unit_break": 1, "unit_price": "0.30"}]},
+     "distributor": {"distributor_name": "Farnell UK", "distributor_common_name": "Farnell",
+                     "distributor_region": "Europe"}},
+]}
+
+
+class TestOemsecrets(unittest.TestCase):
+    def setUp(self):
+        from bomprice.adapters import api_aggregator
+        self.adapter = api_aggregator
+        self.seen_urls = []
+
+        def fake_get_json(url, **_kw):
+            self.seen_urls.append(url)
+            return OEM_PAYLOAD
+
+        self.patches = [
+            patch.object(api_aggregator.net, "get_json", side_effect=fake_get_json),
+            patch.object(api_aggregator.store, "env", return_value="KEY"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def run_adapter(self, cfg):
+        with patch.object(self.adapter, "_oem_settings", return_value=cfg):
+            return self.adapter.oemsecrets(OEM, "LM358DR")[0]
+
+    def test_parse_host_authorisation_lead_prices(self):
+        offers = self.run_adapter({"host": "pro1.oemsecretsapi.com", "currency": "usd", "country": "DE"})
+        self.assertTrue(self.seen_urls[0].startswith("https://pro1.oemsecretsapi.com/partsearch?"))
+        self.assertIn("currency=USD", self.seen_urls[0])
+        self.assertIn("countryCode=DE", self.seen_urls[0])
+        digikey, broker, farnell = offers
+        self.assertEqual((digikey["seller"], digikey["seller_kind"], digikey["ship_from"]),
+                         ("DigiKey", "franchise", "North America"))
+        self.assertEqual((digikey["lead_time_days"], digikey["lead_time_raw"]), (42, "6 weeks"))
+        self.assertEqual(len(digikey["price_breaks"]), 2)
+        self.assertEqual((broker["seller_kind"], broker["price_breaks"], broker["lead_time_days"]),
+                         ("broker", [], None))
+        # USD нет — берётся валюта, которая есть, пустой ключ "None" пропускается
+        self.assertEqual((farnell["currency"], farnell["lead_time_days"]), ("GBP", 10))
+
+    def test_defaults_without_section(self):
+        with patch.object(self.adapter.store, "settings", return_value={}):
+            self.adapter.oemsecrets(OEM, "LM358DR")
+        self.assertTrue(self.seen_urls[0].startswith("https://pro1.oemsecretsapi.com/partsearch?"))
+        self.assertIn("countryCode=HK", self.seen_urls[0])
+        with patch.object(selectmod.store, "settings", return_value={}):
+            cfg = selectmod.store.source_settings("oemsecrets")
+            self.assertEqual((cfg["mode"], cfg["authorization"]), ("only", "api"))
+            self.assertEqual(collectmod.role(OEM), "only")
+            self.assertEqual(selectmod.authorization_mode(OEM), "api")
+        # секция перекрывает умолчание поштучно
+        with patch.object(selectmod.store, "settings", return_value={"oemsecrets": {"mode": "fallback"}}):
+            self.assertEqual(collectmod.role(OEM), "fallback")
+            self.assertEqual(selectmod.authorization_mode(OEM), "api")
+
+    def lead_first(self, oem_adapter, mode="first"):
+        p = part("LM358DR", 50, "Texas Instruments")
+        calls = []
+
+        def fake_get(name):
+            def search(src, query):
+                calls.append(src.id)
+                if src.id == "oemsecrets":
+                    return oem_adapter(src, query)
+                return [{"offer_mpn": "LM358DR", "manufacturer": "Texas Instruments", "stock_qty": 10,
+                         "price_breaks": [{"qty": 1, "price": 0.5}]}], {}
+            return search
+
+        newark = src("newark", adapter="farnell")
+        with patch.object(collectmod.adapters, "get", side_effect=fake_get), \
+                patch.object(selectmod, "authorization_mode", return_value="api"), \
+                patch.object(collectmod, "source_settings",
+                             return_value=dict(selectmod.store.SOURCE_DEFAULTS["oemsecrets"], mode=mode)):
+            offers = collectmod.collect_lead_first(p, OEM, [DIGIKEY, MOUSER, newark], collectmod.Stats(),
+                                                   {"exact"}, use_cache=False, log=lambda *_: None)
+        return calls, offers
+
+    def test_lead_first_skips_sellers_already_at_oem(self):
+        # у OEM есть годный DigiKey (authorised); Win Source — брокер и ничего не закрывает;
+        # Farnell ≠ Newark — Newark спрашивается
+        calls, offers = self.lead_first(lambda s, q: self.adapter.oemsecrets(s, q))
+        self.assertEqual(calls, ["oemsecrets", "mouser", "newark"])
+        self.assertIn("DigiKey", [o["seller"] for o in offers])
+
+    def test_lead_first_falls_back_to_all_when_oem_fails(self):
+        def boom(src, query):
+            raise RuntimeError("суточная квота исчерпана")
+        for mode in ("only", "first"):
+            calls, _ = self.lead_first(boom, mode)
+            self.assertEqual(calls, ["oemsecrets", "digikey", "mouser", "newark"], mode)
+
+    def test_lead_only_turns_direct_apis_off(self):
+        # OEM ответил — прямые API не спрашиваются, даже по Mouser/Newark, которых у него нет
+        calls, offers = self.lead_first(lambda s, q: self.adapter.oemsecrets(s, q), "only")
+        self.assertEqual(calls, ["oemsecrets"])
+        self.assertTrue(offers)
+        # ответил пусто — тоже без прямых API: прогон был, позиция уйдёт в RFQ
+        calls, offers = self.lead_first(lambda s, q: ([], {}), "only")
+        self.assertEqual(set(calls), {"oemsecrets"})
+        self.assertEqual(offers, [])
+
+    def test_seller_filters_and_role(self):
+        raws = self.run_adapter({})
+        cases = [
+            ({}, ["DigiKey", "Win Source", "Farnell"]),
+            ({"regions": ["Europe"]}, ["Win Source", "Farnell"]),
+            ({"exclude_sellers": ["win source"]}, ["DigiKey", "Farnell"]),
+            ({"only_sellers": ["FARNELL"]}, ["Farnell"]),
+            ({"in_stock_only": True}, ["DigiKey", "Farnell"]),
+        ]
+        for cfg, expected in cases:
+            with patch.object(collectmod, "source_settings", return_value=cfg):
+                got = [r["seller"] for r in collectmod._seller_filter(OEM, raws)]
+            self.assertEqual(got, expected, cfg)
+        for cfg, expected in (({}, "fallback"), ({"mode": "Main"}, "main"), ({"mode": "off"}, "off")):
+            with patch.object(collectmod, "source_settings", return_value=cfg):
+                self.assertEqual(collectmod.role(OEM), expected)
+        with patch.object(collectmod, "source_settings", return_value={}):
+            self.assertEqual(collectmod.role(DIGIKEY), "main")
+        with patch.object(collectmod, "source_settings", return_value={"mode": "always"}):
+            with self.assertRaises(SystemExit):
+                collectmod.role(OEM)
+
+    def test_oem_offer_reaches_selection(self):
+        p = part("LM358DR", 50, "Texas Instruments")
+        raws = self.run_adapter({})
+        recs = [collectmod._finalize(r, p, OEM, "exact", "ref") for r in raws]
+        with patch.object(selectmod, "authorization_mode", return_value="api"):
+            result = selectmod.best(recs, p, RATES, BY_ID, CFG)
+        self.assertEqual(result["status"], "FOUND")
+        # оба в наличии; Farnell 0.30 GBP = 0.40 USD дешевле DigiKey 0.42 USD при qty 50; брокер отсеян
+        self.assertEqual(result["distributor"], "Farnell")
+        self.assertAlmostEqual(result["price_usd"], 0.4, places=4)
+        # приоритет preferred_sources действует и на DigiKey, пришедший через oemsecrets
+        recs = [collectmod._finalize(r, p, OEM, "exact", "ref") for r in raws]
+        with patch.object(selectmod, "authorization_mode", return_value="api"):
+            result = selectmod.best(recs, p, RATES, BY_ID, dict(CFG, preferred_sources=["digikey", "mouser"]))
+        self.assertEqual(result["distributor"], "DigiKey")
+        self.assertEqual([a["distributor"] for a in result["alternatives"]], ["DigiKey", "Farnell"])
 
 
 if __name__ == "__main__":

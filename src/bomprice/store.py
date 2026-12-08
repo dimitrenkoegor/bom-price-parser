@@ -59,6 +59,34 @@ def settings() -> dict:
     return load_toml("settings")
 
 
+# Умолчания тонкой настройки площадок: работают без секции [<id>] в settings.toml,
+# секция перекрывает их поштучно. Хост/страна/валюта oemsecrets продублированы
+# в адаптере (он общий с count pars и этого словаря не видит).
+SOURCE_DEFAULTS: dict[str, dict] = {
+    "oemsecrets": {
+        "host": "pro1.oemsecretsapi.com",
+        "currency": "USD",
+        "country": "HK",
+        "mode": "only",
+        "authorization": "api",
+        # франшизная площадка → имена этого продавца у oemsecrets (без регистра, целиком)
+        "covers": {
+            "digikey": ["digikey", "digi-key"],
+            "mouser": ["mouser electronics", "mouser"],
+            "newark": ["newark"],
+            "tme": ["tme"],
+        },
+    },
+}
+
+
+def source_settings(source_id: str) -> dict:
+    """Умолчания площадки из SOURCE_DEFAULTS, поверх — секция [<id>] из settings.toml."""
+    merged = dict(SOURCE_DEFAULTS.get(source_id, {}))
+    merged.update(settings().get(source_id, {}) or {})
+    return merged
+
+
 # ── .env ─────────────────────────────────────────────────────────────────────
 
 _env: dict[str, str] | None = None

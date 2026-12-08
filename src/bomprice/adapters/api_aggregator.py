@@ -1,7 +1,8 @@
 """Агрегаторы по ключу: Nexar (Octopart), OEMsecrets, Arrow.
 
-Все три выключены в config/sources.toml до появления ключа. Код готов:
-заполнить .env и переставить enabled = true — больше ничего не требуется.
+Включаются в config/sources.toml (enabled) при наличии ключа в .env.
+OEMsecrets дополнительно настраивается секцией [oemsecrets] в config/settings.toml
+(хост, валюта, страна); без секции — умолчания _OEM_DEFAULTS.
 
 Ценность Nexar: один запрос отдаёт продавцов Verical, Rochester, Avnet, TTI,
 Arrow, Future и сам Octopart — то есть четыре обязательных сайта из листа 2,
@@ -93,36 +94,74 @@ def nexar(src, query: str):
     return offers, payload
 
 
+_OEM_LEAD_FACTOR = {"days": 1, "weeks": 7}
+
+
+_OEM_DEFAULTS = {"host": "pro1.oemsecretsapi.com", "currency": "USD", "country": "HK"}
+
+
+def _oem_settings() -> dict:
+    """Умолчания (платный хост pro1, склады и цены для Гонконга) + [oemsecrets] из settings.toml."""
+    cfg = dict(_OEM_DEFAULTS)
+    try:
+        cfg.update(store.settings().get("oemsecrets", {}) or {})
+    except SystemExit:
+        pass
+    return cfg
+
+
+def _oem_lead(row: dict) -> tuple[int | None, str]:
+    """lead_time + lead_time_format (Days/Weeks/Unknown) → (дни, «10 weeks»)."""
+    raw = str(row.get("lead_time") or "").strip()
+    unit = str(row.get("lead_time_format") or "").strip().lower()
+    if raw.isdigit() and int(raw) > 0 and unit in _OEM_LEAD_FACTOR:
+        return int(raw) * _OEM_LEAD_FACTOR[unit], f"{raw} {unit}"
+    return None, raw if raw not in ("", "0") else ""
+
+
 def oemsecrets(src, query: str):
+    """partsearch v3. Отдаёт ВСЕ предложения без фильтрации: фильтры продавцов
+    из [oemsecrets] применяет оркестратор уже после кэша, чтобы правка настроек
+    действовала сразу, а не через сутки жизни кэша."""
     key = store.env("OEMSECRETS_API_KEY")
     if not key:
         return [], None
     # суточную квоту (rate.daily) списывает оркестратор до вызова адаптера —
     # здесь второй раз не списываем, иначе каждый запрос стоил бы две единицы
+    cfg = _oem_settings()
+    host = (cfg.get("host") or _OEM_DEFAULTS["host"]).strip().strip("/")
+    want = (cfg.get("currency") or "USD").upper()
 
-    url = ("https://oemsecretsapi.com/partsearch?"
+    url = (f"https://{host}/partsearch?"
            + urllib.parse.urlencode({"searchTerm": query, "apiKey": key,
-                                     "currency": "USD", "countryCode": "US"}))
+                                     "currency": want,
+                                     "countryCode": cfg.get("country") or _OEM_DEFAULTS["country"]}))
     payload = net.get_json(url, rps=src.rps)
 
     offers = []
     for row in payload.get("stock") or []:
         dist = row.get("distributor") or {}
-        prices = row.get("prices") or {}
-        currency = "USD" if "USD" in prices else (next(iter(prices), "USD"))
+        prices = row.get("prices") if isinstance(row.get("prices"), dict) else {}
+        prices = {k: v for k, v in prices.items() if k and k != "None" and v}
+        currency = want if want in prices else next(iter(prices), want)
         breaks = [{"qty": t.get("unit_break"), "price": t.get("unit_price"),
                    "currency": currency} for t in prices.get(currency) or []]
+        lead_days, lead_raw = _oem_lead(row)
+        authorised = str(row.get("distributor_authorisation_status") or "").lower() == "authorised"
         offers.append({
             "offer_mpn": row.get("part_number") or "",
             "offer_pn": row.get("part_number") or "",
             "sku": row.get("sku") or "",
             "manufacturer": row.get("manufacturer") or "",
-            "seller": dist.get("distributor_name") or "",
-            "seller_kind": "broker",
+            "seller": dist.get("distributor_common_name") or dist.get("distributor_name") or "",
+            # отметка самого OEMsecrets: authorised → франшизный, independent → брокер
+            "seller_kind": "franchise" if authorised else "broker",
+            "ship_from": dist.get("distributor_region") or "",
             "stock_qty": row.get("quantity_in_stock"),
             "moq": row.get("moq"), "packaging": row.get("packaging") or "",
-            "lead_time_raw": row.get("lead_time") or "",
+            "lead_time_days": lead_days, "lead_time_raw": lead_raw,
             "date_code": str(row.get("date_code") or ""),
+            "lifecycle": row.get("life_cycle") or "",
             "price_breaks": breaks, "currency": currency,
             "source_url": row.get("buy_now_url") or src.deep_link(query),
         })

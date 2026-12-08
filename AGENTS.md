@@ -6,8 +6,11 @@
 заказчика, где на каждую позицию выбрано **одно** предложение авторизованного
 дистрибьютора либо собственный склад, либо стоит `RFQ`. Источники цен — выгрузка
 собственного склада (`stock/NEW_Склад.xlsx`) и официальные API: DigiKey, Mouser, TME,
-Newark/Farnell в основном проходе, oemsecrets/Nexar как добивка RFQ-остатка. Рядом с
-выбранным предложением файл показывает склад и варианты трёх дистрибьюторов.
+Newark/Farnell и oemsecrets. Прогон идёт через oemsecrets (в нём эти дистрибьюторы уже
+есть); прямые API включаются по позиции, только если oemsecrets не ответил (умолчания —
+`store.SOURCE_DEFAULTS`, перекрытие — `[oemsecrets]` в `config/settings.toml`). Nexar —
+добивка RFQ-остатка. Рядом с выбранным предложением файл показывает склад и варианты
+трёх дистрибьюторов.
 
 **Браузера в проекте нет.** Площадка без API — это `RFQ`, а не повод открывать сайт.
 Обзор всех предложений по позиции со всего спектра площадок (включая браузерные и
@@ -33,7 +36,7 @@ python -m unittest discover tests                     # тесты
 | прогнать BOM, посчитать цены, флаги, одна позиция, превью, кэш | [`.agents/workflows/api-search.md`](.agents/workflows/api-search.md) |
 | письмо с BOM, автоответ, монитор, автозапуск, HOLD_ON_RFQ | [`.agents/workflows/mail-monitor.md`](.agents/workflows/mail-monitor.md) |
 | можно ли взять этот артикул, аналог, суффикс упаковки, маска `x`, производитель | [`.agents/rules/part-matching.md`](.agents/rules/part-matching.md) |
-| какое предложение выбрать, авторизованные, MOQ, брекет, сток, склад, приоритет DigiKey/Mouser, когда RFQ | [`.agents/rules/price-selection.md`](.agents/rules/price-selection.md) |
+| какое предложение выбрать, авторизованные, MOQ, брекет, сток, склад, приоритет DigiKey/Mouser, когда RFQ, настройки oemsecrets | [`.agents/rules/price-selection.md`](.agents/rules/price-selection.md) |
 | колонки, стили, заливки, формат цены, сноска, рубли | [`.agents/rules/output-format.md`](.agents/rules/output-format.md) |
 | ключи, домены, зависимости, структура пакета, площадки | [`.agents/references/environment.md`](.agents/references/environment.md) |
 | артикул или бренд разобран неверно | `config/brands.toml` (словарь), `src/bomprice/mpn.py` (общий с count pars) |
